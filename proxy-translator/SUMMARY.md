@@ -1,6 +1,6 @@
 # OpenCode 思考内容翻译代理 — 方案总结
 
-> 将 AI 编程助手的英文思考过程（reasoning）实时翻译为中文，无缝集成到 OpenCode TUI 中。
+> 当前实现及配置以 [README 的翻译性能设置](../README.md#翻译性能设置) 为准。下文的方案探索、旧版阻塞时序和示例代码保留作历史参考。当前默认 `fast` 模式复用段落译文，`full` 模式只翻译完成事件；独立文本与心跳可先于译文转发。
 >
 > 设计原则：**通用、轻量、可插拔**。不局限于 OpenCode，任何 SSE 驱动的 AI 前端均可适配。
 
@@ -504,7 +504,9 @@ timeout 3 curl -sN http://localhost:8081/global/event
 | `OT_SERVER_PORT` | `4096` | 上游 OpenCode Server 端口 |
 | `OT_OLLAMA_HOST` | `localhost:11434` | Ollama 服务地址 |
 | `OT_MODEL` | `kaelri/hy-mt2:1.8b` | 翻译模型名 |
-| `OT_TRANSLATE_TIMEOUT_MS` | `30000` | 翻译超时（毫秒） |
+| `OT_TRANSLATE_TIMEOUT_MS` | `30000` | 翻译排队和请求总超时（毫秒） |
+| `OT_TRANSLATION_MODE` | `fast` | `fast` 复用段落或 `full` 完成后翻译全文 |
+| `OT_TRANSLATE_CONCURRENCY` | `2` | 共享并发上限（1–16） |
 | `OT_MAX_CACHE_SIZE` | `2000` | 缓存最大条目数 |
 | `OT_CACHE_TTL_MS` | `86400000` | 缓存 TTL（24h） |
 

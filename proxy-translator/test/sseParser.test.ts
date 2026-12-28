@@ -33,7 +33,7 @@ it('同一批完成事件逆序返回且一条失败时，逐条回退并保序'
     if (id === 'B') throw new Error('模拟翻译错误');
     return translated(id);
   });
-  assert.equal(output, frame(translated('A')) + heartbeat + frame(complete('B')) + frame(translated('C')));
+  assert.equal(output, heartbeat + frame(translated('A')) + frame(complete('B')) + frame(translated('C')));
 });
 
 it('逐字节分包保留中文、表情、混合换行、非对象和未结束的尾帧', async () => {

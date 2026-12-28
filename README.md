@@ -201,7 +201,7 @@ hook 按插件注册顺序串行执行。若你同时使用「整体替换 syste
 | 状态文件 | `~/.config/opencode/chinese-mode.json` | 相同，可直接沿用 |
 | 外部依赖 | 所有平台需要 PowerShell 7 | 需要 `@opencode/plugin`（由 OpenCode 运行时提供；必要时安装匹配版本） |
 
-注入文案和状态字段与 V1 版保持一致；V2 的 `context` hook 只覆盖主对话请求，不覆盖标题、压缩、临时生成等辅助请求。`/chinese` 命令由插件本身注册，因此在 Windows / macOS / Linux / Android 上都不需要 PowerShell。
+V2 沿用 V1 状态字段。`context` hook 覆盖主对话请求，不覆盖标题、压缩、临时生成等辅助请求。语言偏好能影响可见输出，无法保证模型的内部推理语言。终端快捷命令依赖 V2 的 TUI 和 RPC 接口，已按 OpenCode 2.6.7 适配。
 
 ### 安装
 
@@ -228,6 +228,8 @@ Copy-Item -Recurse plugin-v2\chinese-mode "$HOME\.config\opencode\plugins\"
 
 ```text
 ~/.config/opencode/plugins/chinese-mode/index.ts
+~/.config/opencode/plugins/chinese-mode/rpc.ts
+~/.config/opencode/plugins/chinese-mode/tui.ts
 ```
 
 #### 第 2 步：在全局 opencode.json 中注册插件
@@ -287,7 +289,20 @@ opencode api get /api/plugin
 
 ### 使用与设置项
 
-V2 版 `/chinese` 支持与 V1 相同的全部参数（`on` / `off` / `status` / `tools-on` / `tools-off` / `enhanced-on` / `enhanced-off`），状态文件字段含义也不变。V1 使用 `/chinese-*` 固定命令，V2 使用 `/chinese <参数>`，两套命令不会同名冲突。
+**终端推荐 `/zh`**：即时弹窗，无需模型请求，不写入会话。其他客户端可使用 `/chinese <参数>`，通过 `session.synthetic` 返回状态，`resume: false` 不启动新一轮模型请求；反馈会进入收件箱，可能在下次会话运行时显示。升级时请覆盖整个插件目录并执行 `/reload`。
+
+| 终端示例 | 功能 |
+|---|---|
+| `/zh` 或 `/zh status` | 只读查询。原有 `/chinese` 无参数时仍切换总开关 |
+| `/zh help` | 查看命令说明 |
+| `/zh on`、`/zh off`、`/zh toggle` | 开启、关闭、切换总开关 |
+| `/zh reply-on`、`/zh reply-off` | 控制中文回复提示 |
+| `/zh thinking-on`、`/zh thinking-off` | 控制思考语言偏好，关闭时一并停用强化提示 |
+| `/zh tools-on`、`/zh tools-off` | 控制工具说明语言 |
+| `/zh enhanced-on`、`/zh enhanced-off` | 控制防漂移强化，开启时自动开启思考语言偏好 |
+| `/zh reset` | 恢复默认：总开关、回复、思考语言偏好、强化开启，工具说明使用默认语言 |
+
+两种命令共享同一组参数和服务端状态。开启任一区域时总开关会自动开启，设置对该用户的全部会话生效。
 
 ### 从 V1 升级
 
@@ -491,8 +506,8 @@ TUI ──▶ 翻译代理(8081) ──▶ OpenCode Server(4096)
 
 - 全量 HTTP 反向代理，修改连接地址即可接入
 - 自动识别 SSE 事件流中的 reasoning 内容
-- 实时翻译为中文，保留事件结构和顺序
-- 支持本地 Ollama 和云端 API 两种翻译后端
+- 保留事件结构和译文顺序，普通文本和心跳可提前转发
+- 通过 Ollama 的 `/api/chat` 翻译，可配置服务地址
 
 ### 预期成果
 
@@ -500,9 +515,9 @@ TUI ──▶ 翻译代理(8081) ──▶ OpenCode Server(4096)
 |------|------|
 | **实时中文段落** | 英文思考按段落实时翻译为中文，逐段展示，不等 completion |
 | **零配置接入** | 无需修改 OpenCode 配置或代码，只需将 TUI 连接到代理端口 |
-| **事件完整性** | 所有 SSE 事件严格按原始顺序透传，翻译不会破坏 TUI 的状态机 |
+| **事件完整性** | 同一消息片段依次处理，译文按输入顺序发出，带 SSE 游标的事件和会话结束通知等待前序译文 |
 | **优雅降级** | 翻译引擎不可用时自动回退到英文原文，TUI 功能不受影响 |
-| **可插拔翻译后端** | 支持本地 Ollama 和云端 API 两种模式，用户可根据硬件条件和预算选择 |
+| **翻译模式** | 默认按段落实时翻译，也可选择完成时统一翻译 |
 | **通用架构** | 不绑定 OpenCode，任何 SSE 驱动的 AI 前端均可通过修改事件识别逻辑适配 |
 
 ### 快速开始
@@ -523,6 +538,18 @@ npm run dev
 # 5. 连接 OpenCode
 opencode --server http://localhost:8081
 ```
+
+### 翻译性能设置
+
+启动代理前设置环境变量，重启代理生效。默认值适合先试用。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `OT_TRANSLATION_MODE` | `fast` | 复用已翻译段落，只补译剩余文本。上游修订已译原文或翻译失败时回退到全文翻译。`full` 模式实时透传原文，完成后统一翻译一次 |
+| `OT_TRANSLATE_CONCURRENCY` | `2` | 单个代理实例共享的翻译并发上限，取值 1–16，资源紧张时可设为 1 |
+| `OT_TRANSLATE_TIMEOUT_MS` | `30000` | 单次翻译的排队与网络请求总超时，超时后返回原文 |
+
+在 `proxy-translator` 目录执行 `npm test` 可运行离线回归测试，无需 Ollama。
 
 ### 一键启动快捷键（推荐）
 

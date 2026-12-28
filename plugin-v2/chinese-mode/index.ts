@@ -16,9 +16,10 @@
  */
 
 import { Plugin } from "@opencode/plugin"
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { ChineseMode } from "./rpc.ts"
 
 // 状态文件路径（与 /chinese 命令共享）
 const STATE_FILE = join(homedir(), ".config", "opencode", "chinese-mode.json")
@@ -45,10 +46,8 @@ let cache: { key: string; state: State } | undefined
 /** 读取状态文件；文件缺失或损坏时静默回退到默认值，不影响正常会话 */
 function loadState(): State {
   try {
-    if (!existsSync(STATE_FILE)) return { ...DEFAULT_STATE }
-
     const stat = statSync(STATE_FILE)
-    const key = `${stat.mtimeMs}:${stat.size}`
+    const key = `${stat.ino}:${stat.mtimeMs}:${stat.size}`
     if (cache?.key === key) return { ...cache.state }
 
     const raw = JSON.parse(readFileSync(STATE_FILE, "utf8")) as Partial<State>
@@ -63,6 +62,7 @@ function loadState(): State {
     cache = { key, state }
     return { ...state }
   } catch {
+    cache = undefined
     return { ...DEFAULT_STATE }
   }
 }
@@ -92,10 +92,21 @@ function statusLine(state: State): string {
   return `中文模式: ${mode} (配置: ${areas.join(", ")}；当前不生效)`
 }
 
-/** 解析 /chinese 参数并更新状态 */
-function applyAction(raw: string): { state: State; message: string } {
-  const action = (raw.trim() || "toggle").toLowerCase()
+function help(command: string): string {
+  return [
+    `${command} [toggle | on | off | status | reset | help]（省略参数时${command === "/zh" ? "查看状态" : "切换总开关"}）`,
+    "回复：reply-on / reply-off；思考语言偏好：thinking-on / thinking-off",
+    "工具说明：tools-on / tools-off；防漂移：enhanced-on / enhanced-off",
+    "区域开启时自动打开总开关；reset 恢复默认值。设置对所有会话生效。",
+  ].join("\n")
+}
+
+/** 查询和帮助只读；重复设置相同的值时避免写盘。 */
+function applyAction(raw: string, command: string): string {
+  const action = (raw.trim() || (command === "/zh" ? "status" : "toggle")).toLowerCase()
+  if (action === "help") return help(command)
   const state = loadState()
+  const before = JSON.stringify(state)
 
   switch (action) {
     case "on":
@@ -103,6 +114,16 @@ function applyAction(raw: string): { state: State; message: string } {
       break
     case "off":
       state.enabled = false
+      break
+    case "reply-on":
+    case "reply-off":
+      state.reply = action === "reply-on"
+      if (state.reply) state.enabled = true
+      break
+    case "thinking-on":
+    case "thinking-off":
+      state.thinking = action === "thinking-on"
+      if (state.thinking) state.enabled = true
       break
     case "tools-on":
       state.tools = true
@@ -113,25 +134,35 @@ function applyAction(raw: string): { state: State; message: string } {
       break
     case "enhanced-on":
       state.enhanced = true
+      state.thinking = true
       state.enabled = true
       break
     case "enhanced-off":
       state.enhanced = false
       break
     case "status":
+      return statusLine(state)
+    case "reset":
+      Object.assign(state, DEFAULT_STATE)
       break
     case "toggle":
       state.enabled = !state.enabled
       break
     default:
-      return {
-        state,
-        message: `未知参数: ${raw.trim()}。用法: /chinese [on|off|status|tools-on|tools-off|enhanced-on|enhanced-off]，无参数时为切换开关。`,
-      }
+      return `未知参数，请检查命令。\n${help(command)}`
   }
 
-  saveState(state)
-  return { state, message: statusLine(state) }
+  if (action === "reset" || before !== JSON.stringify(state)) saveState(state)
+  return statusLine(state)
+}
+
+function executeAction(action: string, command: "/zh" | "/chinese") {
+  try {
+    const message = applyAction(action, command)
+    return { message, error: message.startsWith("未知参数") }
+  } catch {
+    return { message: "中文模式设置保存失败，请检查 chinese-mode.json 所在目录的写入权限。", error: true }
+  }
 }
 
 // ---- 基础指令（简短正向，参考 dsh-chinese-mode 的实测有效文案，
@@ -156,6 +187,9 @@ const TEXT_ENHANCED = [
 export default Plugin.define({
   id: "chinese-mode",
   async setup(ctx) {
+    await ctx.rpc.register(ChineseMode, {
+      apply: async input => executeAction((input as { action: string }).action, "/zh"),
+    })
     // 每次主对话模型请求前组装 system prompt 时注入中文指令（对应 V1 的
     // experimental.chat.system.transform，但 V2 使用 context hook）。
     await ctx.session.hook("context", (event) => {
@@ -185,15 +219,11 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "chinese",
-        description: "切换中文模式（思考/回复中文注入开关）",
+        description: "中文模式：status 查看，help 列出开关，reset 恢复默认",
         execute: async ({ sessionID, prompt, delivery }) => {
-          const { message } = applyAction(prompt.text)
-          await ctx.session.prompt({
-            ...prompt,
-            sessionID,
-            text: `用户执行了 /chinese 命令来切换 opencode 中文模式，下面是切换脚本的输出：\n\n${message}\n\n请根据上面的输出，用一句简短的中文向用户确认当前中文模式的状态。不要执行任何其他操作，不要输出多余内容。`,
-            delivery,
-          })
+          const { message } = executeAction(prompt.text, "/chinese")
+          // 直接发送状态说明，不调用 session.prompt，也不唤醒模型。
+          await ctx.session.synthetic({ sessionID, text: message, description: message, delivery, resume: false })
         },
       })
     })

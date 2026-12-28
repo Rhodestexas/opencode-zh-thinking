@@ -17,7 +17,7 @@ async function main(): Promise<void> {
   // 启动时检测 Ollama 状态
   const ollama = await checkOllama(config);
   if (!ollama.ok) {
-    console.warn('[入口] Ollama 不可用，代理将以纯透传模式运行。');
+    console.warn('[入口] Ollama 不可用，翻译失败时将回退原文。');
   } else if (ollama.missingModel) {
     console.warn(
       `[入口] 模型 ${config.model} 未拉取，请运行: ollama pull ${config.model}`,
@@ -27,6 +27,7 @@ async function main(): Promise<void> {
   const server = createProxy(config);
   server.listen(config.listenPort, () => {
     console.log(`[入口] 代理已启动: http://localhost:${config.listenPort}`);
+    console.log(`[入口] 翻译模式: ${config.translationMode}，最大并发: ${config.translateConcurrency}`);
     console.log(
       `[入口] 目标 Server: http://${config.serverHost}:${config.serverPort}`,
     );

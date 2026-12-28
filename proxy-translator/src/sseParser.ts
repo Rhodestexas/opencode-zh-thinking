@@ -55,66 +55,97 @@ export function createSSETransform(
   const decoder = new StringDecoder('utf8');
   let buffer = '';
   let passingThrough = false;
+  const jobs = new Map<string, Promise<string>>();
+  let ordered = Promise.resolve();
+  let count = 0;
+  let queuedChars = 0;
 
-  async function processChunk(chunk: Buffer): Promise<string> {
+  function emit(value: string) {
+    if (value && !stream.destroyed) stream.push(value);
+  }
+
+  async function dispatch(raw: string, end: string) {
+    const frame = parseFrame(raw);
+    const event = frame?.event;
+    const part = event?.properties.part as { id?: string; type?: string } | undefined;
+    const id = part?.id ?? event?.properties.partID;
+    const complete = event && getEventCategory(event) === 'reasoning-complete';
+    const tracked = typeof id === 'string' && (jobs.has(id) || state.reasoningBuffers.has(id));
+    // 带 SSE 游标的事件、会话结束和删除通知不能越过之前的译文。
+    const barrier = /^id:/m.test(raw) || /^(session\.|message\.(removed|part\.removed))/.test(event?.type ?? '');
+    if (barrier) await ordered;
+    if (!frame || !event || (!tracked && !complete && part?.type !== 'reasoning')) {
+      emit(raw + end);
+      return;
+    }
+    const key = typeof id === 'string' ? id : '';
+    const previous = jobs.get(key);
+    const run = async () => {
+      if (state.controller.signal.aborted) return '';
+      if (complete) {
+        const result = await translateEvent(event, config, state);
+        return frame.serialize(result ?? event) + end;
+      }
+      const output = await handleBusEvent(event, config, state);
+      return output.map(item => frame.serialize(item) + end).join('');
+    };
+    // 相同 part 串行更新，独立 part 可并行翻译，译文按输入顺序写回。
+    const task = (previous ? previous.then(run) : run()).catch(() => raw + end);
+    jobs.set(key, task);
+    count++;
+    queuedChars += raw.length;
+    ordered = ordered.then(async () => {
+      emit(await task);
+      if (jobs.get(key) === task) jobs.delete(key);
+      count--;
+      queuedChars -= raw.length;
+    });
+    // 有界积压；下游变慢时让 Transform 的写入回调施加背压。
+    if (barrier || count >= 128 || queuedChars >= 4 * MAX_FRAME_CHARS) await ordered;
+  }
+
+  async function processChunk(chunk: Buffer) {
     buffer += decoder.write(chunk);
-    const results: Array<string | Promise<string>> = [];
     const delimiter = /\r?\n\r?\n/g;
     let start = 0;
     for (const match of buffer.matchAll(delimiter)) {
-      if (state.controller.signal.aborted) return '';
+      if (state.controller.signal.aborted) return;
       const raw = buffer.slice(start, match.index);
       const end = match[0];
       start = match.index + end.length;
       if (passingThrough || raw.length > MAX_FRAME_CHARS) {
-        results.push(raw + end);
+        await ordered;
+        emit(raw + end);
         passingThrough = false;
         continue;
       }
-      const frame = parseFrame(raw);
-      if (!frame) {
-        results.push(raw + end);
-        continue;
-      }
-      const { event, serialize } = frame;
-      try {
-        if (getEventCategory(event) === 'reasoning-complete') {
-          // 每个完成事件占一个位置，单独回退，输出顺序与请求完成顺序无关。
-          results.push(translateEvent(event, config, state)
-            .then(output => serialize(output ?? event) + end)
-            .catch(() => raw + end));
-        } else {
-          // 同一消息的增量依赖上一帧写入的缓冲区，必须依次处理。
-          const output = await handleBusEvent(event, config, state);
-          results.push(...output.map(item => serialize(item) + end));
-        }
-      } catch {
-        results.push(raw + end);
-      }
+      await dispatch(raw, end);
     }
     buffer = buffer.slice(start);
     // 超长或缺少分隔符的帧直接透传，只保留可能跨块的分隔符前缀。
     if (buffer.length > MAX_FRAME_CHARS || passingThrough) {
       passingThrough = true;
       const tail = buffer.match(/(?:\r?\n)?\r?$/)![0];
-      results.push(buffer.slice(0, buffer.length - tail.length));
+      await ordered;
+      emit(buffer.slice(0, buffer.length - tail.length));
       buffer = tail;
     }
-    return (await Promise.all(results)).join('');
   }
 
-  return new Transform({
+  const stream = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
-      processChunk(chunk).then(text => callback(null, text), callback);
+      processChunk(chunk).then(() => callback(), callback);
     },
     flush(callback) {
-      callback(null, buffer + decoder.end());
+      ordered.then(() => callback(null, buffer + decoder.end()), callback);
     },
     destroy(error, callback) {
       state.controller.abort();
       state.reasoningBuffers.clear();
+      jobs.clear();
       buffer = '';
       callback(error);
     },
   });
+  return stream;
 }
