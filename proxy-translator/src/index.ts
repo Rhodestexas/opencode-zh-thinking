@@ -39,6 +39,7 @@ async function main(): Promise<void> {
   const shutdown = () => {
     console.log('\n[入口] 关闭代理...');
     server.close(() => process.exit(0));
+    server.closeAllConnections();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

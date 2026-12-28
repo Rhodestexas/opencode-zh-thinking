@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import { handleBusEvent, createReasoningState, isReasoningComplete, translateEvent } from '../src/eventHandler.js';
 import { loadConfig } from '../src/config.js';
@@ -11,6 +11,10 @@ function makeEvent(type: string, props: Record<string, unknown>): BusEvent {
 }
 
 describe('V2 段落流式翻译', () => {
+  beforeEach(() => {
+    mock.method(globalThis, 'fetch', async () => Response.json({ message: { content: '模拟译文' } }));
+  });
+  afterEach(() => mock.reset());
   it('累积 reasoning delta 并在段落边界后翻译', async () => {
     const state = createReasoningState();
 
@@ -57,7 +61,7 @@ describe('V2 段落流式翻译', () => {
     const r2 = await handleBusEvent(d2, config, state);
     assert.strictEqual(r2.length, 1, '第一个段落翻译转发');
     assert.strictEqual(typeof r2[0].properties.delta, 'string');
-    assert.ok((r2[0].properties.delta as string).includes('para') === false, '应翻译为中文');
+    assert.strictEqual(r2[0].properties.delta, '模拟译文\n\n');
 
     // 第二段落内容
     const d3 = makeEvent('message.part.delta', { partID: 'p2', field: 'text', delta: 'para two text' });
@@ -122,7 +126,35 @@ describe('V2 段落流式翻译', () => {
     assert.ok(translated !== null);
     const partText = (translated!.properties as any).part.text;
     assert.strictEqual(typeof partText, 'string');
-    assert.ok(partText.length > 0, '翻译结果不应为空');
+    assert.strictEqual(partText, '模拟译文');
+  });
+
+  it('一万条文本和已完成消息不留下缓冲区', async () => {
+    const state = createReasoningState();
+    for (let i = 0; i < 10000; i++) {
+      const id = String(i);
+      for (const part of [{ id: `text-${id}`, type: 'text' }, { id, type: 'reasoning' },
+        { id, type: 'reasoning', time: { end: 1 } }]) {
+        await handleBusEvent(makeEvent('message.part.updated', { part }), config, state);
+      }
+    }
+    assert.equal(state.reasoningBuffers.size, 0);
+  });
+
+  it('异常长段落回退时保留已缓冲的内容，未结束消息数量有上限', async () => {
+    const state = createReasoningState();
+    for (let i = 0; i < 1000; i++) {
+      const part = { id: String(i), type: 'reasoning' };
+      await handleBusEvent(makeEvent('message.part.updated', { part }), config, state);
+    }
+    assert.equal(state.reasoningBuffers.size, 256);
+    const send = (delta: string) => handleBusEvent(makeEvent('message.part.delta', {
+      field: 'text', partID: '0', delta,
+    }), config, state);
+    assert.deepEqual(await send('开头'), []);
+    const tail = 'a'.repeat(65536);
+    assert.equal((await send(tail))[0].properties.delta, '开头' + tail);
+    assert.equal((await send('结尾'))[0].properties.delta, '结尾');
   });
 
   it('多个连接互不干扰', async () => {

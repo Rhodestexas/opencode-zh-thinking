@@ -8,7 +8,7 @@ export function initCache(config: Pick<Config, 'maxCacheSize' | 'cacheTtlMs'>): 
 }
 
 /** 直接调用 Ollama 翻译，无缓存 */
-export async function translateText(text: string, config: Config): Promise<string> {
+export async function translateText(text: string, config: Config, signal?: AbortSignal): Promise<string> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), config.translateTimeoutMs);
 
@@ -32,7 +32,7 @@ export async function translateText(text: string, config: Config): Promise<strin
           num_predict: Math.max(1024, Math.ceil(text.length * 2)),
         },
       }),
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     });
 
     if (!res.ok) throw new Error(`Ollama 返回 ${res.status}: ${await res.text()}`);
@@ -47,12 +47,12 @@ export async function translateText(text: string, config: Config): Promise<strin
 }
 
 /** 带缓存+回退的翻译接口 */
-export async function translateWithFallback(text: string, config: Config): Promise<string> {
+export async function translateWithFallback(text: string, config: Config, signal?: AbortSignal): Promise<string> {
   try {
     if (!cache) initCache(config);
-    return await cache!.getOrSet(text, () => translateText(text, config));
+    return await cache!.getOrSet(text, shared => translateText(text, config, shared), signal);
   } catch (err) {
-    console.warn('[Translator] 翻译失败，回退原文:', (err as Error).message);
+    if (!signal?.aborted) console.warn('[Translator] 翻译失败，回退原文:', (err as Error).message);
     return text;
   }
 }
