@@ -2,175 +2,120 @@ import type { BusEvent } from './sseParser.js';
 import type { Config } from './config.js';
 import { translateWithFallback } from './translator.js';
 
-/** 每个 SSE 连接独立的 reasoning 追踪状态 */
+// 防止缺少结束事件或段落分隔符的长连接无限积累状态。
+const MAX_ACTIVE_PARTS = 256;
+const MAX_BUFFER_CHARS = 64 * 1024;
+
+interface PartBuffer {
+  tail: string;
+  source: string;
+  translated: string;
+  reusable: boolean;
+}
+
 export interface ReasoningState {
-  /** partID → part.type 映射（来自 message.part.updated） */
-  partTypes: Map<string, 'text' | 'reasoning' | 'step-start' | 'step-finish'>;
-  /** 正在翻译的 partID 集合，避免重复翻译 */
-  translating: Set<string>;
-  /** 按段落累积的 reasoning delta 文本（partID → 累积文本） */
-  reasoningBuffers: Map<string, string>;
+  reasoningBuffers: Map<string, PartBuffer>;
+  controller: AbortController;
 }
 
-/** 创建新的 reasoning 状态（每个 SSE 连接一个） */
 export function createReasoningState(): ReasoningState {
-  return { partTypes: new Map(), translating: new Set(), reasoningBuffers: new Map() };
+  return { reasoningBuffers: new Map(), controller: new AbortController() };
 }
 
-/** 判断是否是 reasoning 完成信号 */
+interface Part {
+  id?: string;
+  type?: string;
+  text?: string;
+  time?: { end?: number };
+}
+
 export function isReasoningComplete(event: BusEvent): boolean {
-  const part = (event.properties as any)?.part as
-    | { type?: string; time?: { end?: number }; text?: string }
-    | undefined;
-  return (
-    event.type === 'message.part.updated' &&
-    part?.type === 'reasoning' &&
-    part.time?.end != null &&
-    !!part.text
-  );
+  const part = event.properties?.part as Part | undefined;
+  return event.type === 'message.part.updated' && part?.type === 'reasoning' &&
+    part.time?.end != null && typeof part.text === 'string' && part.text.length > 0;
 }
 
-/**
- * 检查事件类型（用于 transform 中快速判断是否需要特殊处理）。
- */
 export function getEventCategory(event: BusEvent): 'reasoning-complete' | 'other' {
-  if (isReasoningComplete(event)) return 'reasoning-complete';
-  return 'other';
+  return isReasoningComplete(event) ? 'reasoning-complete' : 'other';
 }
 
-/**
- * 分段翻译 reasoning 文本。
- * 将文本按 \n\n 切分，只翻译第一个段落（留待后续段落等下一批）。
- * 返回 { translated: 已翻译的段落文本, remaining: 未翻译的剩余文本 }。
- */
-async function translateParagraphs(
-  bufferedText: string,
-  config: Config,
-): Promise<{ translated: string[]; remaining: string }> {
-  const paragraphs = bufferedText.split('\n\n');
-
-  // 如果末尾是空字符串（文本以 \n\n 结尾），说明所有段落都完整
-  if (paragraphs.length >= 2 && paragraphs[paragraphs.length - 1] === '') {
-    // 所有段落完整，翻译全部（去掉最后的空元素）
-    paragraphs.pop();
-    const translated = await Promise.all(
-      paragraphs.map(p => translateWithFallback(p, config)),
-    );
-    return { translated, remaining: '' };
-  }
-
-  if (paragraphs.length >= 2) {
-    // 至少有一个完整段落
-    const completeParas = paragraphs.slice(0, -1);
-    const remaining = paragraphs[paragraphs.length - 1];
-    const translated = await Promise.all(
-      completeParas.map(p => translateWithFallback(p, config)),
-    );
-    return { translated, remaining };
-  }
-
-  // 没有完整段落
-  return { translated: [], remaining: bufferedText };
-}
-
-/**
- * 异步翻译 reasoning content，返回修改后的事件。
- * 在后台调用，不阻塞主事件流。
- */
 export async function translateEvent(
-  event: BusEvent,
-  config: Config,
-  state: ReasoningState,
+  event: BusEvent, config: Config, state: ReasoningState,
 ): Promise<BusEvent | null> {
-  const props = event.properties as Record<string, unknown>;
-  const part = props.part as { id?: string; text?: string; time?: { start: number; end?: number } };
-
-  if (!part.id || !part.text) return null;
-
-  // 清理该 partID 的累积缓冲（delta 阶段的段落翻译已经由 handleBusEvent 处理）
+  const part = event.properties.part as Part;
+  if (!part?.id) return null;
+  const previous = state.reasoningBuffers.get(part.id);
   state.reasoningBuffers.delete(part.id);
-
-  console.log('[EventHandler] 翻译完整 reasoning 完成, partID:', part.id, '长度:', part.text.length);
-  const translated = await translateWithFallback(part.text, config);
-  const isTranslated = translated !== part.text;
-  console.log(
-    '[EventHandler] 翻译' + (isTranslated ? '成功' : '失败(回退)') +
-    ', 结果长度:', translated.length,
-  );
-
-  return {
-    ...event,
-    properties: {
-      ...props,
-      part: { ...part, text: translated },
-    },
-  };
+  if (!part.text) return null;
+  // 完成帧是最终依据。原文有修订或段落翻译曾回退时，重新翻译全文。
+  let text: string;
+  if (config.translationMode === 'fast' && previous?.reusable && previous.source &&
+      part.text.startsWith(previous.source)) {
+    const tail = part.text.slice(previous.source.length);
+    text = previous.translated + (tail.trim()
+      ? await translateWithFallback(tail, config, state.controller.signal) : tail);
+  } else if (previous?.reusable && part.text === previous.source.trimEnd()) {
+    text = previous.translated.trimEnd();
+  } else {
+    text = await translateWithFallback(part.text, config, state.controller.signal);
+  }
+  if (text === part.text) return event;
+  return { ...event, properties: { ...event.properties, part: { ...part, text } } };
 }
 
-/**
- * 处理单个 BusEvent，返回待转发的事件列表。
- *
- * 策略：
- * - reasoning delta：累积文本 → 检测段落边界 → 翻译已完成段落并返回翻译后的 delta 事件
- * - reasoning completion：由 sseParser 中的 translateEvent 处理
- * - 其他事件：原样透传
- */
 export async function handleBusEvent(
-  event: BusEvent,
-  config: Config,
-  state: ReasoningState,
+  event: BusEvent, config: Config, state: ReasoningState,
 ): Promise<BusEvent[]> {
-  const props: Record<string, unknown> = event.properties ?? {};
-  const part = props.part as
-    | { id?: string; type?: string; text?: string }
-    | undefined;
-
-  switch (event.type) {
-    case 'message.part.updated': {
-      // 记录 partID → part.type 映射
-      if (part?.id && (part.type === 'reasoning' || part.type === 'text')) {
-        state.partTypes.set(part.id, part.type);
-        // 初始化该 partID 的累积缓冲
-        if (!state.reasoningBuffers.has(part.id)) {
-          state.reasoningBuffers.set(part.id, '');
-        }
+  const { reasoningBuffers: buffers, controller } = state;
+  if (config.translationMode === 'full') return [event];
+  const { partID, delta, field } = event.properties;
+  if (event.type === 'message.part.updated') {
+    const part = event.properties.part as Part | undefined;
+    if (part?.id) {
+      if (part.type !== 'reasoning' || part.time?.end != null) {
+        buffers.delete(part.id);
+      } else if (!buffers.has(part.id) && buffers.size < MAX_ACTIVE_PARTS) {
+        buffers.set(part.id, { tail: '', source: '', translated: '', reusable: true });
       }
-      return [event];
     }
-
-    case 'message.part.delta': {
-      const p = props as { partID: string; field: string; delta?: string };
-      const partType = state.partTypes.get(p.partID);
-
-      if (partType === 'reasoning' && p.delta) {
-        // ========== 按段落累积 + 翻译 ==========
-        const current = state.reasoningBuffers.get(p.partID) || '';
-        const accumulated = current + p.delta;
-        if (!accumulated) return [];
-
-        const { translated, remaining } = await translateParagraphs(accumulated, config);
-
-        // 更新缓冲
-        state.reasoningBuffers.set(p.partID, remaining);
-
-        if (translated.length === 0) {
-          // 没有完整段落，继续缓冲
-          return [];
-        }
-
-        // 每段创建一个 delta 事件（保留原始事件的类型和结构）
-        const deltaEvents: BusEvent[] = translated.map(t => ({
-          ...event,
-          properties: { ...p as unknown as Record<string, unknown>, delta: t },
-        }));
-        return deltaEvents;
-      }
-
-      // 非 reasoning delta → 原样透传
-      return [event];
-    }
-
-    default:
-      return [event];
   }
+  if (event.type === 'message.part.removed' && typeof partID === 'string') buffers.delete(partID);
+  if (event.type !== 'message.part.delta' || typeof partID !== 'string' ||
+      field !== 'text' || typeof delta !== 'string' || !buffers.has(partID)) return [event];
+
+  const buffer = buffers.get(partID)!;
+  const accumulated = buffer.tail + delta;
+  const withDelta = (text: string) => ({ ...event, properties: { ...event.properties, delta: text } });
+  if (accumulated.length > MAX_BUFFER_CHARS) {
+    buffers.delete(partID);
+    return [withDelta(accumulated)];
+  }
+
+  // 保留原段落分隔符；先更新缓冲，避免断开后异步任务重新创建状态。
+  if (!accumulated.includes('\n')) {
+    buffer.tail = accumulated;
+    return [];
+  }
+  const paragraphs = accumulated.split(/(\r?\n\r?\n)/);
+  buffer.tail = paragraphs.pop()!;
+  const output: BusEvent[] = [];
+  for (let i = 0; i < paragraphs.length; i += 2) {
+    if (controller.signal.aborted) break;
+    const text = paragraphs[i];
+    const translated = text.trim() ? await translateWithFallback(text, config, controller.signal) : text;
+    const separator = paragraphs[i + 1];
+    if (buffer.reusable) {
+      if ((translated === text && text.trim()) ||
+          buffer.source.length + text.length + separator.length > MAX_BUFFER_CHARS ||
+          buffer.translated.length + translated.length + separator.length > MAX_BUFFER_CHARS) {
+        buffer.reusable = false;
+        buffer.source = buffer.translated = '';
+      } else {
+        buffer.source += text + separator;
+        buffer.translated += translated + separator;
+      }
+    }
+    output.push(withDelta(translated + separator));
+  }
+  return output;
 }

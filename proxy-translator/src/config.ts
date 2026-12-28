@@ -12,6 +12,8 @@ export interface Config {
   model: string;
   /** 翻译超时（ms），默认 30000 */
   translateTimeoutMs: number;
+  translationMode: 'fast' | 'full';
+  translateConcurrency: number;
   /** 缓存最大条目数，默认 2000 */
   maxCacheSize: number;
   /** 缓存 TTL（ms），默认 24h */
@@ -19,6 +21,7 @@ export interface Config {
 }
 
 export function loadConfig(): Config {
+  const concurrency = Number(process.env.OT_TRANSLATE_CONCURRENCY);
   return {
     listenPort: Number(process.env.OT_LISTEN_PORT ?? 8081),
     serverHost: process.env.OT_SERVER_HOST ?? 'localhost',
@@ -26,6 +29,8 @@ export function loadConfig(): Config {
     ollamaHost: process.env.OT_OLLAMA_HOST ?? 'localhost:11434',
     model: process.env.OT_MODEL ?? 'kaelri/hy-mt2:1.8b',
     translateTimeoutMs: Number(process.env.OT_TRANSLATE_TIMEOUT_MS ?? 30000),
+    translationMode: process.env.OT_TRANSLATION_MODE === 'full' ? 'full' : 'fast',
+    translateConcurrency: Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 16 ? concurrency : 2,
     maxCacheSize: Number(process.env.OT_MAX_CACHE_SIZE ?? 2000),
     cacheTtlMs: Number(process.env.OT_CACHE_TTL_MS ?? 86400000),
   };
